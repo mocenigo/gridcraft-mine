@@ -43,7 +43,7 @@ gridcraft-mcp = { workspace = true }
 craft-control = { workspace = true, features = ["agents"] }
 # `--control`: the framework's control server and its token, the ones the agents link runs.
 craft-automation = { workspace = true, features = ["agents", "ui"] }
-craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "842aedc3b7fdd1500d095ba4fd62a7b60e8b04da" }
+craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "d525cf04982a102cd219b437c96f4823b831d436" }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 arboard = { workspace = true, features = ["image-data", "wayland-data-control"] }
@@ -65,28 +65,22 @@ muda = { version = "0.21", default-features = false }
 # by PdfCraft and PhotoCraft) registers the handler (Objective-C interop needs unsafe, which our
 # workspace forbids) behind a safe API. Pinned exactly: review the diff before bumping.
 fmv-macos-events = "=0.1.0"
-# apple_events.rs brings the app forward for a Dock quit's question; open_panel.rs shows File ›
-# Open's panel with a completion block; save_sheet.rs asks Save Changes as a sheet on the
-# workbook's window; font_panel.rs receives the system font panel's and colour panel's picks. Already in Cargo.lock
-# (muda, winit, rfd); pinned exactly to the same versions.
-block2 = "=0.6.2"
+# apple_events.rs brings the app forward for a Dock quit's question; font_panel.rs receives the
+# system font panel's and colour panel's picks. Already in Cargo.lock (muda, winit); pinned exactly to the same versions.
 objc2 = "=0.6.5"
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSAlert", "NSApplication", "NSButton", "NSColor", "NSColorPanel", "NSColorSpace", "NSControl", "NSFont", "NSFontManager", "NSFontPanel", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSView", "NSWindow", "NSWindowRestoration"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSString", "NSURL", "NSValue"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSButton", "NSColor", "NSColorPanel", "NSColorSpace", "NSControl", "NSFont", "NSFontManager", "NSFontPanel", "NSPanel", "NSResponder", "NSView", "NSWindow", "NSWindowRestoration", "block2", "NSAlert", "NSOpenPanel", "NSSavePanel"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSDictionary", "NSString", "NSValue", "NSArray", "NSURL"] }
+block2 = "=0.6.2"
 
 # tests/mac_menu_appkit.rs: reads AppKit's menu bar back. Already in Cargo.lock (muda, winit);
 # pinned exactly to the same versions.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2 = "=0.6.5"
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSAlert", "NSApplication", "NSButton", "NSControl", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSButton", "NSControl", "NSView", "NSAlert", "NSWindow"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString"] }
 
 [[test]]
 name = "mac_menu_appkit"
-harness = false
-
-[[test]]
-name = "mac_open_panel"
 harness = false
 
 # tests/mac_font_panel.rs: the font panel's picks through AppKit, on the main thread.
@@ -97,4 +91,8 @@ harness = false
 # tests/mac_save_sheet_appkit.rs: the Save Changes sheets on real windows.
 [[test]]
 name = "mac_save_sheet_appkit"
+harness = false
+
+[[test]]
+name = "mac_open_panel"
 harness = false

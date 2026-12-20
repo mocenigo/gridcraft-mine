@@ -78,6 +78,17 @@ impl SheetApp {
                 if !self.commit_edit(0, 0, false, false) {
                     return false;
                 }
+                // A workbook without a file asks where to save it. A sheet (macOS) answers on a
+                // later frame, so closing (and quitting on) waits for that answer.
+                if self.services.pick_async.is_some() && self.session.active().is_some_and(|d| d.path.is_none()) {
+                    let suggested = self.session.active().map(|d| d.display_title()).unwrap_or_else(|| "Book1".into());
+                    // Another sheet still open refuses the request: the question stays, to be
+                    // answered once that sheet is.
+                    return self.pick_path(
+                        crate::PathPick::Save(suggested),
+                        super::AfterPick::SaveThen { after: AfterSave { close: true, quit: quitting }, extension: "xlsx", ctx: ctx.clone() },
+                    ) != Some(false);
+                }
                 let request = SaveRequest::Command { id: "file.save".into(), params: json!({}) };
                 self.save_then(request, AfterSave { close: true, quit: quitting }, ctx);
             }
@@ -96,13 +107,13 @@ impl SheetApp {
 
     /// Runs a save and then `after`. When the save (or the Save As it leads to) has to ask what it
     /// may lose, the question takes `after` along and the answer goes on with it.
-    fn save_then(&mut self, request: SaveRequest, after: AfterSave, ctx: &egui::Context) {
+    pub(super) fn save_then(&mut self, request: SaveRequest, after: AfterSave, ctx: &egui::Context) {
         self.after_save = Some(after);
         match request {
             SaveRequest::Command { id, params } => self.run_or_alert(&id, params),
-            SaveRequest::Download => {
-                if !self.hold_save(SaveRequest::Download) {
-                    self.download_workbook("xlsx");
+            SaveRequest::Download { save_as } => {
+                if !self.hold_save(SaveRequest::Download { save_as }) {
+                    self.download_workbook("xlsx", save_as);
                 }
             }
         }
@@ -142,7 +153,7 @@ impl SheetApp {
     pub(super) fn save_losses_to_ask(&self, request: &SaveRequest) -> SaveLosses {
         let losses = match request {
             SaveRequest::Command { id, params } => save_losses(&self.session, id, params),
-            SaveRequest::Download => xlsx_save_losses(&self.session),
+            SaveRequest::Download { .. } => xlsx_save_losses(&self.session),
         };
         let agreed = self.session.active().and_then(|d| self.accepted_losses.get(&d.uid));
         if agreed == Some(&losses) { SaveLosses::default() } else { losses }
@@ -174,6 +185,12 @@ impl SheetApp {
             SaveLossAnswer::Json => {
                 let title = self.session.active().map(|d| d.display_title()).unwrap_or_else(|| "Book1".into());
                 let name = std::path::Path::new(&title).with_extension("json").to_string_lossy().into_owned();
+                if self.services.pick_async.is_some() {
+                    return self.pick_path(
+                        crate::PathPick::Save(name),
+                        super::AfterPick::SaveThen { after: pending.after, extension: "json", ctx: ctx.clone() },
+                    ) != Some(false);
+                }
                 if let Some(pick) = &self.services.pick_save {
                     let Some(path) = pick(&name) else { return false };
                     // The picked name is kept (the picker asked about replacing that file): another
@@ -181,7 +198,7 @@ impl SheetApp {
                     let path = if std::path::Path::new(&path).extension().is_none() { format!("{path}.json") } else { path };
                     self.save_then(SaveRequest::Command { id: "file.save".into(), params: json!({"path": path}) }, pending.after, ctx);
                 } else if self.services.download.is_some() {
-                    self.download_workbook("json");
+                    self.download_workbook("json", false);
                     if pending.after.close {
                         self.close_if_saved(pending.after.quit, ctx);
                     }
@@ -196,13 +213,14 @@ impl SheetApp {
     }
 
     /// Hands the workbook, encoded as `format`, to the browser.
-    pub(super) fn download_workbook(&mut self, format: &str) {
+    pub(super) fn download_workbook(&mut self, format: &str, save_as: bool) {
         match self.run("file.saveBytes", json!({"format": format})) {
             Ok(r) => {
-                if let Some(dl) = &self.services.download
+                let deliver = self.services.host_save_as.as_ref().filter(|_| save_as).or(self.services.download.as_ref());
+                if let Some(deliver) = deliver
                     && let Some(b) = r.get("base64").and_then(Json::as_str).and_then(gridcraft_engine::io::base64_decode)
                 {
-                    dl(r.get("name").and_then(Json::as_str).unwrap_or("Book.xlsx"), &b);
+                    deliver(r.get("name").and_then(Json::as_str).unwrap_or("Book.xlsx"), &b);
                 }
             }
             Err(e) => self.alert(e),

@@ -10,6 +10,7 @@ use super::{
     clamp_interface_scale, clean_error, control, desktop_theme, dialogs, editor, floating_pictures, formula_bar, formula_locale, grid, i18n, json,
     keytips, macro_ui, panes, pivot_pane, printing, ribbon, tabs, text_box, theme, widgets,
 };
+pub(crate) use pick::{AfterPick, PendingPick};
 
 mod clipboard;
 mod commands;
@@ -20,6 +21,7 @@ mod files;
 mod fonts;
 mod input;
 mod keys;
+mod pick;
 mod prefs;
 mod print;
 mod quit;
@@ -48,6 +50,7 @@ impl SheetApp {
             ctrl_wheel: false,
             synthetic_pending: false,
             synthetic_injected_at_pass: None,
+            links_from_synthetic: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
@@ -87,6 +90,8 @@ impl SheetApp {
             capture_geometry_from_raw: false,
             selected_object: None,
             chart_cache: Default::default(),
+            spark_cache: Default::default(),
+            name_volatility: Default::default(),
             clipboard_text_at_copy: None,
             cut_text: None,
             accepted_losses: Default::default(),
@@ -96,6 +101,7 @@ impl SheetApp {
             macros: macro_ui::MacroUi::default(),
             started: now_ms(),
             allow_close: false,
+            pending_pick: None,
             window_controls: false,
             viewport_commands: Vec::new(),
             bring_forward: false,
@@ -138,6 +144,7 @@ impl SheetApp {
         let open: Vec<u64> = self.session.documents().iter().map(|d| d.uid).collect();
         floating_pictures::forget_closed(ctx, &open);
         self.chart_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).retain_docs(open.iter().copied());
+        self.spark_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).retain_docs(&open);
         self.apply_font_state(ctx);
         if let Some(answer) = self.desktop_theme.take_change() {
             self.desktop_dark = Some(answer);
@@ -155,6 +162,7 @@ impl SheetApp {
         // issues the capture command (after every widget, so a command cannot be missed).
         control::drain_screenshots(self, ctx);
         control::poll(self, ctx);
+        self.poll_pick(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         control::poll_agents(self, ctx);
         // Printing feedback is polled once per frame, here, so hidden windows and logic-only

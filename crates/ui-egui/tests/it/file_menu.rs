@@ -167,6 +167,107 @@ fn print_preview_draws_checkbox_cells_but_keeps_plain_booleans() {
 }
 
 #[test]
+fn print_preview_uses_error_modes_and_preserves_visible_formulas() {
+    use egui::Shape;
+    use gridcraft_engine::model::ErrorPrintMode;
+    use serde_json::json;
+
+    let mut h = harness(Services::default());
+    for (cell, input) in [("A1", "=1/0"), ("A2", "#REF!"), ("A3", "'#DIV/0!")] {
+        h.state_mut().run("cell.set", json!({"cell": cell, "input": input})).unwrap();
+    }
+    h.state_mut().run("formulas.showFormulas", json!({"on": true})).unwrap();
+    h.state_mut().run("ui.backstage", json!({"page": "print"})).unwrap();
+
+    for (mode, printed_error) in [
+        (ErrorPrintMode::Displayed, Some("#REF!")),
+        (ErrorPrintMode::Blank, None),
+        (ErrorPrintMode::Dash, Some("--")),
+        (ErrorPrintMode::Na, Some("#N/A")),
+    ] {
+        let doc = h.state_mut().session.active_mut().unwrap();
+        Arc::make_mut(&mut doc.wb).sheet_mut(0).unwrap().print.error_print_mode = Some(mode);
+        h.run_steps(3);
+        assert_eq!(page(&h), Some("print"));
+        let count = |text| h.output().shapes.iter().filter(|shape| matches!(&shape.shape, Shape::Text(t) if t.galley.text() == text)).count();
+        assert_eq!(count("=1/0"), 1, "{mode:?}");
+        assert_eq!(count("#DIV/0!"), 1, "{mode:?}");
+        for error in ["#REF!", "--", "#N/A"] {
+            assert_eq!(count(error), usize::from(printed_error == Some(error)), "{mode:?}");
+        }
+    }
+}
+
+#[test]
+fn clear_recent_files_from_backstage_keeps_open_workbooks() {
+    use egui::accesskit::Role;
+    use gridcraft_engine::model::Workbook;
+
+    const CLEAR: &str = "Clear recent files";
+    const FIRST: &str = "Recent Alpha.xlsx";
+    const SECOND: &str = "Recent Beta.xlsx";
+    let dir = std::env::temp_dir().join(format!("gridcraft-clear-recent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let alpha = dir.join(FIRST);
+    let beta = dir.join(SECOND);
+    let bytes = gridcraft_xlsx::write_xlsx(&Workbook::new()).unwrap();
+    for path in [&alpha, &beta] {
+        std::fs::write(path, &bytes).unwrap();
+    }
+    let mut h = harness(Services::default());
+    h.state_mut().ui.autocomplete = false;
+    h.state_mut().open_path(alpha.to_str().unwrap());
+    h.state_mut().open_path(beta.to_str().unwrap());
+    assert_eq!(h.state().ui.recent, [beta.to_str().unwrap(), alpha.to_str().unwrap()]);
+    // Refresh the accessibility tree after direct state opens before navigating the actual File tab.
+    h.run_steps(3);
+    let documents = |app: &SheetApp| app.session.documents().iter().map(|doc| (doc.uid, doc.path.clone(), doc.is_dirty())).collect::<Vec<_>>();
+    let before = documents(h.state());
+    let active = h.state().session.active_window();
+    assert!(before.iter().any(|(_, path, dirty)| path.as_deref() == alpha.to_str() && !dirty));
+    assert!(before.iter().any(|(_, path, dirty)| path.as_deref() == beta.to_str() && !dirty));
+
+    choose(&mut h, "Home");
+    assert!(!h.get_by_role_and_label(Role::Button, CLEAR).accesskit_node().is_disabled());
+    choose(&mut h, "Open");
+    h.get_by_role_and_label(Role::Button, FIRST);
+    h.get_by_role_and_label(Role::Button, SECOND);
+    h.get_by_role_and_label(Role::Button, CLEAR).focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, CLEAR).is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(page(&h), Some("open"));
+    assert!(h.state().ui.recent.is_empty());
+    assert!(h.get_by_role_and_label(Role::Button, CLEAR).accesskit_node().is_disabled());
+    h.get_by_label("No recent workbooks yet.");
+    assert!(h.query_by_label(FIRST).is_none());
+    assert!(h.query_by_label(SECOND).is_none());
+    assert_eq!(documents(h.state()), before);
+    assert_eq!(h.state().session.active_window(), active);
+
+    let saved_prefs = serde_json::to_vec(&h.state().ui).unwrap();
+    let mut restarted = harness(Services::default());
+    restarted.state_mut().ui = serde_json::from_slice::<gridcraft_ui_egui::UiState>(&saved_prefs).unwrap().at_startup();
+    choose(&mut restarted, "Open");
+    assert!(restarted.get_by_role_and_label(Role::Button, CLEAR).accesskit_node().is_disabled());
+    assert!(!restarted.state().ui.autocomplete);
+    restarted.state_mut().open_path(alpha.to_str().unwrap());
+    // Opening a workbook closes Backstage, so render the ribbon before the next File-tab click.
+    restarted.run_steps(3);
+    choose(&mut restarted, "Open");
+    assert_eq!(restarted.state().ui.recent, [alpha.to_str().unwrap()]);
+    assert!(!restarted.get_by_role_and_label(Role::Button, CLEAR).accesskit_node().is_disabled());
+    restarted.get_by_role_and_label(Role::Button, FIRST);
+    assert!(restarted.query_by_label(SECOND).is_none());
+    for path in [&alpha, &beta] {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        std::fs::remove_file(path).unwrap();
+    }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn a_workbook_new_from_the_file_tab_opens_on_home() {
     let opened = Arc::new(Mutex::new(0));
     let capture = opened.clone();
@@ -303,6 +404,83 @@ fn save_actions_include_the_cell_draft_and_close_keeps_the_unsaved_prompt() {
     assert_eq!(h.state().session.documents().len(), 1);
     assert_eq!(h.state().dialog.as_ref().map(|d| d.name()), Some("saveChanges"));
     assert_eq!(h.state().session.active().unwrap().wb.active().unwrap().value(CellRef::new(0, 0)), Value::Number(123.0));
+}
+
+#[test]
+fn hosted_save_and_save_as_keep_the_same_name_and_send_distinct_edits() {
+    use serde_json::json;
+
+    let files = Arc::new(Mutex::new(Vec::new()));
+    let saves = files.clone();
+    let copies = files.clone();
+    let mut h = harness(Services {
+        download: Some(Box::new(move |name, bytes| saves.lock().unwrap().push((false, name.to_owned(), bytes.to_vec())))),
+        host_save_as: Some(Box::new(move |name, bytes| copies.lock().unwrap().push((true, name.to_owned(), bytes.to_vec())))),
+        ..Default::default()
+    });
+    h.state_mut().run("cell.set", json!({"cell": "A1", "input": "11"})).unwrap();
+    choose(&mut h, "Save");
+    assert_eq!(page(&h), Some("saveAs"));
+    click(&mut h, "Download (.xlsx)");
+    let first_save = files.lock().unwrap().pop().unwrap();
+    assert!(!first_save.0, "first Save keeps its intent when it uses the Save As page");
+    h.state_mut().run("file.open", json!({"name": "same-name.xlsx", "base64": gridcraft_engine::io::base64_encode(&first_save.2)})).unwrap();
+    h.run_steps(3);
+
+    h.state_mut().run("cell.set", json!({"cell": "A1", "input": "22"})).unwrap();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    crate::support::frames(&mut h, 3);
+
+    h.state_mut().run("cell.set", json!({"cell": "A1", "input": "33"})).unwrap();
+    h.key_press(egui::Key::F12);
+    crate::support::frames(&mut h, 3);
+
+    h.state_mut().run("cell.set", json!({"cell": "A1", "input": "44"})).unwrap();
+    choose(&mut h, "Save");
+    assert_eq!(page(&h), Some("saveAs"));
+    // Choosing Save As explicitly on the same page overrides the ordinary-Save fallback.
+    choose(&mut h, "Save As");
+    click(&mut h, "Download (.xlsx)");
+    h.state_mut().run("file.exportPdf", json!({})).unwrap();
+
+    let captured = files.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    for ((save_as, name, bytes), (expected_intent, value)) in captured.iter().zip([(false, 22.0), (true, 33.0), (true, 44.0)]) {
+        assert_eq!(*save_as, expected_intent);
+        assert_eq!(name, "same-name.xlsx");
+        let (wb, _) = gridcraft_engine::io::open_bytes(name, bytes).unwrap();
+        assert_eq!(wb.active().unwrap().value(CellRef::new(0, 0)), Value::Number(value));
+    }
+    let (save_as, name, bytes) = &captured[3];
+    assert!(!save_as && name == "same-name.pdf" && bytes.starts_with(b"%PDF-"));
+}
+
+#[test]
+fn hosted_save_as_keeps_its_intent_after_loss_confirmation() {
+    use serde_json::json;
+
+    let files = Arc::new(Mutex::new(Vec::new()));
+    let saves = files.clone();
+    let copies = files.clone();
+    let mut h = harness(Services {
+        download: Some(Box::new(move |_, _| saves.lock().unwrap().push(false))),
+        host_save_as: Some(Box::new(move |_, _| copies.lock().unwrap().push(true))),
+        ..Default::default()
+    });
+    h.state_mut().run("pageLayout.pageSetup", json!({"excluded": true})).unwrap();
+    h.state_mut().run_or_alert("file.saveAs", json!({}));
+    h.run_steps(3);
+    assert_eq!(dialog(&h).as_deref(), Some("saveLoss"));
+    assert!(files.lock().unwrap().is_empty());
+    click(&mut h, "Cancel");
+    assert!(files.lock().unwrap().is_empty());
+    assert!(h.state().session.active().unwrap().is_dirty());
+
+    h.state_mut().run_or_alert("file.saveAs", json!({}));
+    h.run_steps(3);
+    assert_eq!(dialog(&h).as_deref(), Some("saveLoss"));
+    click(&mut h, "Save Anyway");
+    assert_eq!(files.lock().unwrap().as_slice(), &[true]);
 }
 
 /// Where the title bar's icon button for `name` is. Its icon has no text, so it is found by
@@ -617,6 +795,19 @@ fn new_workbook_keeps_the_typed_cell_in_the_first_and_switch_windows_brings_it_b
 }
 
 #[test]
+fn default_zoom_from_command_search_opens_the_options_page_and_a_percent_sets_it() {
+    let mut h = harness(Services::default());
+    h.run_steps(2);
+    h.state_mut().run_or_alert("view.defaultZoom", serde_json::json!({}));
+    h.run_steps(2);
+    assert_eq!(page(&h), Some("options"));
+    assert_eq!(h.state().session.prefs.default_zoom, 100, "choosing it without a value changes nothing");
+
+    h.state_mut().run_or_alert("view.defaultZoom", serde_json::json!({"percent": 150}));
+    assert_eq!(h.state().session.prefs.default_zoom, 150);
+}
+
+#[test]
 fn a_draft_its_workbook_refuses_stops_the_switch_and_stays_open() {
     let mut h = harness(Services::default());
     let book1 = typing_in_book1_then_new(&mut h);
@@ -922,6 +1113,180 @@ fn control_requests_route_to_a_window_and_list_windows() {
     assert_eq!(rows[1]["active"].as_bool(), Some(true));
     let r = call(&mut h, "engine.execute", serde_json::json!({"command": "cell.get", "params": {"cell": "A1"}, "window": 999}));
     assert_eq!(r["ok"], false, "{r}");
+}
+/// macOS shows file pickers as sheets that answer on a later frame (#1911, #2042): nothing is
+/// written before the answer, one sheet is open at a time, and a cancelled or abandoned sheet
+/// frees the picker for the next request.
+#[test]
+fn an_asynchronous_picker_runs_its_action_when_the_answer_arrives() {
+    use gridcraft_ui_egui::PathPick;
+    let dir = std::env::temp_dir().join(format!("gridcraft-async-picker-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    type Asked = Arc<Mutex<Vec<(PathPick, std::sync::mpsc::Sender<Option<String>>)>>>;
+    let asked: Asked = Arc::default();
+    let capture = asked.clone();
+    let mut h = harness(Services {
+        pick_save: Some(Box::new(|_| panic!("the blocking picker runs although a sheet is available"))),
+        pick_async: Some(Box::new(move |pick, answer| capture.lock().unwrap().push((pick, answer)))),
+        ..Default::default()
+    });
+    let next = |asked: &Asked| asked.lock().unwrap().remove(0);
+    h.state_mut().run("cell.set", serde_json::json!({"cell": "A1", "input": "42"})).unwrap();
+    h.state_mut().open_dialog("saveAs", serde_json::json!({}));
+    h.run_steps(2);
+    h.state_mut().open_dialog("saveAs", serde_json::json!({}));
+    assert_eq!(asked.lock().unwrap().len(), 1, "a second request waits for the open sheet");
+    let (pick, answer) = next(&asked);
+    assert!(matches!(&pick, PathPick::Save(s) if s.starts_with("Book")), "Save As suggests the workbook's name: {pick:?}");
+    let target = dir.join("Async.xlsx");
+    h.run_steps(2);
+    assert!(!target.exists(), "nothing is written before the sheet answers");
+    answer.send(Some(target.to_string_lossy().into_owned())).unwrap();
+    h.run_steps(2);
+    assert!(target.exists(), "the workbook is saved once the sheet answers");
+    assert!(h.state().session.active().and_then(|d| d.path.clone()).is_some_and(|p| p.ends_with("Async.xlsx")));
+    // Cancelled: nothing happens, and the next request gets a sheet.
+    h.state_mut().run_or_alert("file.exportPdf", serde_json::json!({}));
+    let (pick, answer) = next(&asked);
+    assert!(matches!(&pick, PathPick::Save(s) if s.ends_with(".pdf")), "Export as PDF suggests a .pdf name: {pick:?}");
+    answer.send(None).unwrap();
+    h.run_steps(2);
+    assert!(h.state().message.is_none());
+    // Abandoned (the host dropped it without answering): the picker is free again too.
+    h.state_mut().open_dialog("open", serde_json::json!({}));
+    let (pick, answer) = next(&asked);
+    assert_eq!(pick, PathPick::Open);
+    drop(answer);
+    h.run_steps(2);
+    h.state_mut().open_dialog("open", serde_json::json!({}));
+    assert_eq!(asked.lock().unwrap().len(), 1, "an abandoned sheet doesn't block the next one");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The frame loop runs while a sheet is up, so the control channel can switch or close workbooks
+/// before it answers: Save As still saves the workbook that asked, or nothing if it was closed.
+#[test]
+fn an_asynchronous_save_goes_to_the_workbook_that_asked() {
+    use gridcraft_ui_egui::PathPick;
+    let dir = std::env::temp_dir().join(format!("gridcraft-async-owner-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    type Asked = Arc<Mutex<Vec<(PathPick, std::sync::mpsc::Sender<Option<String>>)>>>;
+    let asked: Asked = Arc::default();
+    let capture = asked.clone();
+    let mut h = harness(Services {
+        pick_save: Some(Box::new(|_| panic!("the blocking picker runs although a sheet is available"))),
+        pick_async: Some(Box::new(move |pick, answer| capture.lock().unwrap().push((pick, answer)))),
+        ..Default::default()
+    });
+    let next = |asked: &Asked| asked.lock().unwrap().remove(0);
+    let uid = |h: &egui_kittest::Harness<'static, SheetApp>| h.state().session.active().map(|d| d.uid);
+    let asker = uid(&h);
+    h.state_mut().open_dialog("saveAs", serde_json::json!({}));
+    let (_, answer) = next(&asked);
+    h.state_mut().run("file.new", serde_json::json!({})).unwrap();
+    let other = uid(&h);
+    assert_ne!(asker, other);
+    // The workbook made meanwhile is editing a text box when the answer comes.
+    let shape = h.state_mut().run("insert.textBox", serde_json::json!({"at": "B2", "width": 200, "height": 80, "text": "note"})).unwrap()["shape"]
+        .as_u64()
+        .unwrap() as u32;
+    assert!(h.state_mut().begin_text_box_edit(shape));
+    let target = dir.join("Asker.xlsx");
+    answer.send(Some(target.to_string_lossy().into_owned())).unwrap();
+    h.run_steps(2);
+    assert!(target.exists());
+    let docs = h.state().session.documents();
+    assert!(docs.iter().find(|d| Some(d.uid) == asker).and_then(|d| d.path.clone()).is_some_and(|p| p.ends_with("Asker.xlsx")));
+    assert!(docs.iter().find(|d| Some(d.uid) == other).is_some_and(|d| d.path.is_none()), "the workbook made meanwhile isn't saved");
+    assert_eq!(uid(&h), other, "the active workbook stays active");
+    // The workbook that asked is closed before the answer: nothing is written, and the user is told.
+    h.state_mut().open_dialog("saveAs", serde_json::json!({}));
+    let (_, answer) = next(&asked);
+    h.state_mut().run("file.close", serde_json::json!({"force": true})).unwrap();
+    let gone = dir.join("Gone.xlsx");
+    answer.send(Some(gone.to_string_lossy().into_owned())).unwrap();
+    h.run_steps(2);
+    assert!(!gone.exists());
+    assert!(h.state().message.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Asynchronous picker requests, in order, with the channel each one is answered on.
+type Asked = Arc<Mutex<Vec<(gridcraft_ui_egui::PathPick, std::sync::mpsc::Sender<Option<String>>)>>>;
+
+/// A harness whose only picker is an asynchronous one (macOS sheets): every request is recorded.
+fn sheet_harness() -> (egui_kittest::Harness<'static, SheetApp>, Asked) {
+    let asked: Asked = Arc::default();
+    let capture = asked.clone();
+    let h = harness(Services {
+        pick_save: Some(Box::new(|_| panic!("the blocking picker runs although a sheet is available"))),
+        pick_async: Some(Box::new(move |pick, answer| capture.lock().unwrap().push((pick, answer)))),
+        ..Default::default()
+    });
+    (h, asked)
+}
+
+/// Quitting with a workbook that has no file: Save asks where with a sheet, and once it answers the
+/// workbook is saved, closed, and the quit goes on (#2906). Cancelling the sheet stops the quit.
+#[test]
+fn quitting_saves_an_untitled_workbook_through_a_sheet_and_goes_on() {
+    let dir = std::env::temp_dir().join(format!("gridcraft-quit-sheet-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut h, asked) = sheet_harness();
+    h.state_mut().run("cell.set", serde_json::json!({"cell": "A1", "input": "42"})).unwrap();
+    h.run_steps(2);
+
+    // Cancelled: nothing is saved or closed, and the app stays open.
+    request_window_close(&mut h);
+    let sent = click_commands(&mut h, "Save");
+    assert!(!sent.contains(&egui::ViewportCommand::Close), "{sent:?}");
+    let (pick, answer) = asked.lock().unwrap().remove(0);
+    assert!(matches!(&pick, gridcraft_ui_egui::PathPick::Save(s) if s.starts_with("Book")), "{pick:?}");
+    answer.send(None).unwrap();
+    let sent = step_commands(&mut h);
+    assert!(!sent.contains(&egui::ViewportCommand::Close), "a cancelled sheet stops the quit: {sent:?}");
+    assert_eq!(h.state().session.documents().len(), 1);
+
+    // Answered: the workbook is written, closes, and the window closes after it.
+    request_window_close(&mut h);
+    click_commands(&mut h, "Save");
+    let (_, answer) = asked.lock().unwrap().remove(0);
+    let target = dir.join("Quit.xlsx");
+    answer.send(Some(target.to_string_lossy().into_owned())).unwrap();
+    let sent = step_commands(&mut h);
+    let (wb, _) = gridcraft_engine::io::open_bytes("Quit.xlsx", &std::fs::read(&target).unwrap()).unwrap();
+    assert_eq!(wb.active().unwrap().value(CellRef::new(0, 0)), Value::Number(42.0));
+    assert!(sent.contains(&egui::ViewportCommand::Close), "the quit goes on once the sheet has saved: {sent:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Save in the Save Changes question while another sheet is still open (File › Open, say): the
+/// sheet can't be asked for, so the question stays open instead of closing unanswered.
+#[test]
+fn save_changes_stays_open_while_another_sheet_is_up() {
+    let (mut h, asked) = sheet_harness();
+    h.state_mut().run("cell.set", serde_json::json!({"cell": "A1", "input": "42"})).unwrap();
+    h.state_mut().open_dialog("open", serde_json::json!({}));
+    h.run_steps(2);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    request_window_close(&mut h);
+    assert_eq!(h.state().dialog.as_ref().map(|d| d.name()), Some("saveChanges"));
+    let sent = click_commands(&mut h, "Save");
+    assert!(!sent.contains(&egui::ViewportCommand::Close), "{sent:?}");
+    assert_eq!(asked.lock().unwrap().len(), 1, "no second sheet while the first is up");
+    assert_eq!(h.state().dialog.as_ref().map(|d| d.name()), Some("saveChanges"), "the question stays open");
+    assert_eq!(h.state().session.documents().len(), 1);
+}
+
+/// File › Save As › Browse… with a sheet: the Backstage closes while the sheet is up, as it does
+/// once a blocking picker has saved, so the sheet sits on the workbook rather than the Backstage.
+#[test]
+fn the_backstage_closes_when_save_as_opens_a_sheet() {
+    let (mut h, asked) = sheet_harness();
+    choose(&mut h, "Save As");
+    click(&mut h, "Browse…");
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    assert!(h.state().backstage.is_none(), "the Backstage closes once the sheet is up");
 }
 
 /// macOS asks Save Changes as a sheet on the workbook's window (`Services::save_prompt`): the
@@ -1395,4 +1760,24 @@ fn a_download_asks_before_it_drops_a_print_exclusion() {
         let names = std::mem::take(&mut *got.lock().unwrap());
         assert_eq!((names.len(), names.first().map(|n| n.ends_with(kind.unwrap_or_default()))), (usize::from(kind.is_some()), kind.map(|_| true)));
     }
+}
+
+#[test]
+fn a_save_loss_sheet_waits_for_the_gridcraft_path() {
+    let (mut h, asked) = sheet_harness();
+    let dir = std::env::temp_dir().join(format!("gridcraft-async-loss-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    h.state_mut().run("file.save", serde_json::json!({"path": dir.join("Book.xlsx")})).unwrap();
+    h.state_mut().run("pageLayout.pageSetup", serde_json::json!({"excluded": true})).unwrap();
+    h.state_mut().run_or_alert("file.save", serde_json::json!({}));
+    h.run_steps(3);
+    click(&mut h, "Save as GridCraft Workbook…");
+    let (pick, answer) = asked.lock().unwrap().remove(0);
+    assert!(matches!(pick, gridcraft_ui_egui::PathPick::Save(s) if s.ends_with(".json")));
+    assert!(h.state().session.active().unwrap().is_dirty());
+    answer.send(Some(dir.join("Kept").to_string_lossy().into_owned())).unwrap();
+    h.run_steps(3);
+    assert!(dir.join("Kept.json").exists());
+    assert!(!h.state().session.active().unwrap().is_dirty());
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,7 +1,11 @@
 //! GridCraft desktop app.
 //!
 //! Usage: `gridcraft [--control <port> [--control-token <token>] [--automation-read-root <dir>]
-//! [--automation-write-root <dir>]] [--sample <name>] [files…]`
+//! [--automation-write-root <dir>]] [--sample <name>] [--region <tag>] [files…]`
+//!
+//! `--region <tag>` (or `--region=<tag>`) overrides the saved region for DATEVALUE and
+//! TIMEVALUE for this launch before the first workbook recalculation. The default is en-US; this choice
+//! is independent of interface language and does not change canonical command input.
 //!
 //! `--control <port>` (or `GRIDCRAFT_CONTROL_PORT`) serves the framework's loopback control server
 //! for the whole run (`craft_automation::server`, the one agents reach through the ArtCraft
@@ -46,8 +50,9 @@ use gridcraft_ui_egui::doc_windows::DocWindows;
 use gridcraft_ui_egui::{Services, SheetApp};
 use serde_json::json;
 
-/// The app, its native window per workbook window, and (macOS) the menu bar, Finder events, the workbooks
-/// picked in the Open panel and the system font panel. The session record and its notice flag are only meaningful in the nightly channel.
+/// The app, its native window per workbook window, and (macOS) the menu bar, Finder events and
+/// the system font and Open panels.
+/// The session record and its notice flag are only meaningful in the nightly channel.
 struct App {
     app: SheetApp,
     windows: DocWindows,
@@ -56,9 +61,9 @@ struct App {
     #[cfg(target_os = "macos")]
     apple_events: fmv_macos_events::Inbox,
     #[cfg(target_os = "macos")]
-    picked: std::sync::mpsc::Receiver<String>,
+    fonts: Option<font_panel::FontPanel>,
     #[cfg(target_os = "macos")]
-    font_panel: Option<font_panel::FontPanel>,
+    picked: std::sync::mpsc::Receiver<String>,
     /// The Nightly session record, shared with the exit hook and the return path.
     nightly: nightly_session::Shared,
     /// Whether this window already told the user the previous session did not finish.
@@ -104,18 +109,18 @@ impl eframe::App for App {
                 self.menu = Some(native_menu::NativeMenu::install(ctx));
             }
             // Made at start, so `follow` can close the panels macOS reopens from the last quit.
-            if self.font_panel.is_none()
+            if self.fonts.is_none()
                 && let Some(mtm) = objc2::MainThreadMarker::new()
             {
                 let wake = ctx.clone();
                 let panel = font_panel::FontPanel::new(mtm, move || wake.request_repaint());
                 // A cell's font has no shadow (nor does xlsx).
                 panel.hide_shadow();
-                self.font_panel = Some(panel);
+                self.fonts = Some(panel);
             }
             // Picks first: they format the window they were made in, before a Window-menu switch or a
             // Finder open makes another one active.
-            if let Some(panel) = &self.font_panel {
+            if let Some(panel) = &self.fonts {
                 for pick in panel.picks() {
                     apply_font_pick(&mut self.app, &pick);
                 }
@@ -123,14 +128,14 @@ impl eframe::App for App {
             if let Some(m) = &mut self.menu {
                 m.poll(&mut self.app, ctx, self.windows.focused_viewport());
                 if std::mem::take(&mut m.show_fonts)
-                    && let Some(panel) = &self.font_panel
+                    && let Some(panel) = &self.fonts
                 {
                     panel.show(active_face(&self.app));
                 }
             }
             apple_events::poll(&self.apple_events, &mut self.app, ctx);
             open_panel::poll(&self.picked, &mut self.app);
-            if let Some(panel) = &self.font_panel {
+            if let Some(panel) = &self.fonts {
                 panel.follow(|| active_face(&self.app));
             }
         }
@@ -254,6 +259,7 @@ fn log_dir() -> Option<std::path::PathBuf> {
     app_dirs::log_dir()
 }
 
+/// Load saved interface and engine preferences, canonicalizing unsupported legacy region tags.
 fn load_prefs(app: &mut SheetApp) {
     if !prefs_enabled() {
         return;
@@ -272,23 +278,33 @@ fn load_prefs(app: &mut SheetApp) {
         app.ui.language = language;
     }
     if let Ok(b) = std::fs::read(dir.join("prefs.json"))
-        && let Ok(p) = serde_json::from_slice(&b)
+        && let Ok(p) = serde_json::from_slice::<gridcraft_engine::Prefs>(&b)
     {
         app.session.prefs = p;
+        // Preference files may predate regions or contain an unsupported tag.
+        app.session.prefs.region = app.session.region().tag.into();
     }
 }
 
+/// Persist interface preferences and deliberate engine choices; session-only overrides are excluded.
 fn save_prefs(app: &SheetApp) {
     if !prefs_enabled() {
         return;
     }
     let Some(dir) = config_dir() else { return };
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(b) = serde_json::to_vec_pretty(&app.ui) {
-        let _ = std::fs::write(dir.join("ui.json"), b);
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        log::warn!("could not create the settings folder {}: {error}", dir.display());
+        return;
     }
-    if let Ok(b) = serde_json::to_vec_pretty(&app.session.prefs) {
-        let _ = std::fs::write(dir.join("prefs.json"), b);
+    for (name, bytes) in [("ui.json", serde_json::to_vec_pretty(&app.ui)), ("prefs.json", serde_json::to_vec_pretty(&app.session.prefs))] {
+        match bytes {
+            Ok(bytes) => {
+                if let Err(error) = std::fs::write(dir.join(name), bytes) {
+                    log::warn!("could not save {name}: {error}");
+                }
+            }
+            Err(error) => log::warn!("could not serialize {name}: {error}"),
+        }
     }
 }
 
@@ -337,34 +353,143 @@ fn services() -> Services {
                 .and_then(|p| p.to_str().map(str::to_string))
         })),
         pick_picture: Some(Box::new(|| {
-            rfd::FileDialog::new()
-                .add_filter("Pictures (PNG, JPEG)", &["png", "jpg", "jpeg"])
-                .pick_file()
-                .and_then(|p| p.to_str().map(str::to_string))
+            rfd::FileDialog::new().add_filter(PICTURE_TYPES.0, PICTURE_TYPES.1).pick_file().and_then(|p| p.to_str().map(str::to_string))
         })),
         pick_save: Some(Box::new(|suggested: &str| {
-            let path = std::path::Path::new(suggested);
-            let stem = path.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Book1").to_string();
-            // The suggested name's type (an export asks for .pdf, .csv or .html) comes first.
-            const TYPES: [(&str, &str); 5] = [
-                ("Excel Workbook (.xlsx)", "xlsx"),
-                ("CSV UTF-8 (.csv)", "csv"),
-                ("Web Page (.html)", "html"),
-                ("PDF (.pdf)", "pdf"),
-                ("GridCraft Workbook (.json)", "json"),
-            ];
-            let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase).filter(|e| TYPES.iter().any(|(_, x)| x == e));
-            let ext = ext.unwrap_or_else(|| "xlsx".to_string());
-            let mut dialog = rfd::FileDialog::new().set_file_name(format!("{stem}.{ext}"));
-            for (label, x) in TYPES.iter().filter(|(_, x)| *x == ext).chain(TYPES.iter().filter(|(_, x)| *x != ext)) {
-                dialog = dialog.add_filter(*label, &[*x]);
+            let (name, types) = save_types(suggested);
+            let mut dialog = rfd::FileDialog::new().set_file_name(name);
+            for (label, x) in types {
+                dialog = dialog.add_filter(label, &[x]);
             }
             dialog.save_file().and_then(|p| p.to_str().map(str::to_string))
         })),
+        #[cfg(target_os = "macos")]
+        pick_async: Some(Box::new(sheets::pick_path)),
+        #[cfg(target_os = "macos")]
+        pick_picture_async: Some(Box::new(sheets::pick_picture)),
         open_url: Some(Box::new(|url: &str| open_with_system(url))),
         printers: Some(print::discover()),
         print_native: Some(print::submit()),
         ..Default::default()
+    }
+}
+
+/// File › Open's file types.
+const OPEN_TYPES: [(&str, &[&str]); 6] = [
+    ("Spreadsheets", &["xlsx", "xlsm", "xls", "xlsb", "ods", "csv", "tsv", "txt", "slk", "json"]),
+    ("Excel Workbook", &["xlsx", "xlsm"]),
+    ("Excel 97-2003 Workbook (import)", &["xls"]),
+    ("Excel Binary Workbook (data import)", &["xlsb"]),
+    ("OpenDocument Spreadsheet (data import)", &["ods"]),
+    ("CSV", &["csv"]),
+];
+
+/// Insert › Pictures' file types.
+const PICTURE_TYPES: (&str, &[&str]) = ("Pictures (PNG, JPEG)", &["png", "jpg", "jpeg"]);
+
+/// The save picker's file name and types for `suggested`. The suggested name's type (an export
+/// asks for .pdf, .csv or .html) comes first.
+fn save_types(suggested: &str) -> (String, Vec<(&'static str, &'static str)>) {
+    const TYPES: [(&str, &str); 5] = [
+        ("Excel Workbook (.xlsx)", "xlsx"),
+        ("CSV UTF-8 (.csv)", "csv"),
+        ("Web Page (.html)", "html"),
+        ("PDF (.pdf)", "pdf"),
+        ("GridCraft Workbook (.json)", "json"),
+    ];
+    let path = std::path::Path::new(suggested);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Book1").to_string();
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).filter(|e| TYPES.iter().any(|(_, x)| x == e));
+    let ext = ext.unwrap_or_else(|| "xlsx".to_string());
+    let types = TYPES.iter().filter(|(_, x)| *x == ext).chain(TYPES.iter().filter(|(_, x)| *x != ext)).copied().collect();
+    (format!("{stem}.{ext}"), types)
+}
+
+/// macOS file pickers shown as sheets on the window (#1911, #2042, #2906).
+///
+/// A blocking picker runs AppKit's modal loop inside winit's event handler. An event delivered
+/// in that loop (a Finder drag, a trackpad gesture, resizing the panel) re-enters winit, whose guard panics
+/// in a callback that can't unwind, and the process aborts. A sheet is begun with a completion
+/// handler instead, so the frame loop keeps running and nothing re-enters. The panel is built on
+/// the main thread, during the frame, as AppKit requires; a worker thread only waits for it.
+#[cfg(target_os = "macos")]
+mod sheets {
+    use std::future::Future;
+    use std::io::Read;
+    use std::pin::Pin;
+    use std::sync::mpsc::Sender;
+    use std::sync::{Arc, PoisonError};
+    use std::task::{Context, Poll, Wake};
+
+    use gridcraft_ui_egui::{Inbox, PathPick};
+
+    type Sheet = Pin<Box<dyn Future<Output = Option<rfd::FileHandle>> + Send>>;
+
+    /// Largest picture read; the Insert Picture dialog refuses anything over 16 MB, and one byte
+    /// more is enough for it to tell.
+    const PICTURE_LIMIT: u64 = 16 * 1024 * 1024 + 1;
+
+    pub fn pick_path(pick: PathPick, answer: Sender<Option<String>>) {
+        let sheet: Sheet = match pick {
+            PathPick::Open => {
+                let mut dialog = rfd::AsyncFileDialog::new();
+                for (label, exts) in super::OPEN_TYPES {
+                    dialog = dialog.add_filter(label, exts);
+                }
+                Box::pin(dialog.pick_file())
+            }
+            PathPick::Save(suggested) => {
+                let (name, types) = super::save_types(&suggested);
+                let mut dialog = rfd::AsyncFileDialog::new().set_file_name(name);
+                for (label, x) in types {
+                    dialog = dialog.add_filter(label, &[x]);
+                }
+                Box::pin(dialog.save_file())
+            }
+        };
+        wait(sheet, move |file| {
+            // The window may have closed meanwhile: then nobody is listening.
+            let _ = answer.send(file.and_then(|f| f.path().to_str().map(str::to_string)));
+        });
+    }
+
+    pub fn pick_picture(inbox: Inbox) {
+        let sheet: Sheet = Box::pin(rfd::AsyncFileDialog::new().add_filter(super::PICTURE_TYPES.0, super::PICTURE_TYPES.1).pick_file());
+        wait(sheet, move |file| {
+            let Some(file) = file else { return };
+            let mut bytes = Vec::new();
+            match std::fs::File::open(file.path()).and_then(|f| f.take(PICTURE_LIMIT).read_to_end(&mut bytes)) {
+                Ok(_) => inbox.lock().unwrap_or_else(PoisonError::into_inner).push((file.file_name(), bytes)),
+                Err(e) => log::warn!("picture {}: {e}", file.path().display()),
+            }
+        });
+    }
+
+    /// Waits for the sheet on a worker thread and hands its answer to `then` there.
+    fn wait(sheet: Sheet, then: impl FnOnce(Option<rfd::FileHandle>) + Send + 'static) {
+        let spawned = std::thread::Builder::new().name("gridcraft-file-sheet".into()).spawn(move || then(block_on(sheet)));
+        // Without the thread the answer is dropped, which the UI reads as "no answer coming".
+        if let Err(e) = spawned {
+            log::warn!("file picker: no thread to wait for it: {e}");
+        }
+    }
+
+    /// Runs a future to completion on the current thread, parking between polls.
+    fn block_on<T>(mut future: Pin<Box<dyn Future<Output = T> + Send>>) -> T {
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = Arc::new(Unpark(std::thread::current())).into();
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
+                return value;
+            }
+            std::thread::park();
+        }
     }
 }
 
@@ -482,7 +607,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 /// it is a file, even a name that reads like one — that is how the Launcher hands a nightly its
 /// documents (`launch_profile::restore_launcher_separator` preserves the separator first), so the
 /// separator itself is never opened as a file.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Default, PartialEq)]
 struct DesktopArgs {
     control_port: Option<u16>,
     control_token: Option<String>,
@@ -494,7 +619,26 @@ struct DesktopArgs {
     /// option): the launch is refused rather than run with other folders.
     invalid: Option<String>,
     sample: Option<String>,
+    region: Option<&'static gridcraft_engine::core::Region>,
     files: Vec<String>,
+}
+
+impl std::fmt::Debug for DesktopArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Destructured without `..`, so a field added later does not compile until it is decided
+        // here whether it may appear in diagnostics.
+        let Self { control_port, control_token, read_root, write_root, invalid, sample, region, files } = self;
+        f.debug_struct("DesktopArgs")
+            .field("control_port", control_port)
+            .field("control_token", &control_token.as_ref().map(|_| "<redacted>"))
+            .field("read_root", read_root)
+            .field("write_root", write_root)
+            .field("invalid", invalid)
+            .field("sample", sample)
+            .field("region", &region.map(|r| r.tag))
+            .field("files", files)
+            .finish()
+    }
 }
 
 fn desktop_args(args: &[String], control_port: Option<u16>, control_token: Option<String>) -> DesktopArgs {
@@ -529,6 +673,21 @@ fn desktop_args(args: &[String], control_port: Option<u16>, control_token: Optio
             "--sample" => {
                 i += 1;
                 parsed.sample = Some(args.get(i).cloned().unwrap_or_else(|| "sales".into()));
+            }
+            flag if flag == "--region" || flag.starts_with("--region=") => {
+                let value = flag.strip_prefix("--region=").or_else(|| {
+                    i += 1;
+                    args.get(i).map(String::as_str)
+                });
+                let result = value
+                    .ok_or_else(|| "--region needs a tag such as en-GB or it-IT".to_owned())
+                    .and_then(|tag| gridcraft_engine::find_region(tag).map_err(|e| format!("--region: {e}")));
+                match result {
+                    Ok(region) => parsed.region = Some(region),
+                    Err(error) => {
+                        parsed.invalid.get_or_insert(error);
+                    }
+                }
             }
             a if a.starts_with("-psn_") => {}
             a => parsed.files.push(a.to_string()),
@@ -649,25 +808,27 @@ fn main() -> eframe::Result<()> {
             None => logger.no_file(),
         }
     }
-    let mut session = Session::new();
+    let mut app = SheetApp::new(Session::new(), services());
+    app.watch_desktop_theme();
+    // Load the saved region and then the explicit override before a sample, blank workbook
+    // or command-line file can perform its first recalculation.
+    load_prefs(&mut app);
+    if let Some(region) = parsed.region {
+        app.session.set_region_override(region);
+    }
     if let Some(s) = &sample
-        && let Err(e) = session.execute("file.new", json!({"sample": s}))
+        && let Err(e) = app.session.execute("file.new", json!({"sample": s}))
     {
         log::warn!("sample {s}: {e}");
     }
-    let mut app = SheetApp::new(session, services());
-    app.watch_desktop_theme();
-    // The updater is a stable-only service: a nightly is installed, replaced and updated by the
-    // Launcher, so it never checks for one, never prompts and never writes craft-update's state.
-    if !nightly {
-        app.start_update_check();
-    }
-    load_prefs(&mut app);
-    // Stamp the startup workbook's author from the persisted user name.
     if app.session.documents().is_empty() {
         app.session.new_workbook();
     }
     app.after_engine(); // Show warnings from the sample.
+    // Nightly installations are updated by the Launcher.
+    if !nightly {
+        app.start_update_check();
+    }
     // Nightly session health: the record is written before the window exists and finished by
     // `on_exit`. A record left by an interrupted run is reported once, then cleared on the next
     // clean quit.
@@ -766,12 +927,12 @@ fn main() -> eframe::Result<()> {
                     app.agents = Some(agents_for(&cc.egui_ctx, true));
                 }
                 #[cfg(target_os = "macos")]
-                let picked = open_panel::connect(&mut app, &cc.egui_ctx);
-                #[cfg(target_os = "macos")]
                 {
                     app.services.save_prompt = Some(save_sheet::hook(&cc.egui_ctx));
                     app.services.end_save_prompt = Some(Box::new(save_sheet::end));
                 }
+                #[cfg(target_os = "macos")]
+                let picked = open_panel::connect(&mut app, &cc.egui_ctx);
                 let windows = DocWindows::new(&mut app, window_builder.clone(), DocWindows::platform_quits_with_last_window());
                 Ok(Box::new(App {
                     app,
@@ -781,9 +942,9 @@ fn main() -> eframe::Result<()> {
                     #[cfg(target_os = "macos")]
                     apple_events: apple_events.connect(&cc.egui_ctx),
                     #[cfg(target_os = "macos")]
-                    picked,
+                    fonts: None,
                     #[cfg(target_os = "macos")]
-                    font_panel: None,
+                    picked,
                     nightly: session_watch.clone(),
                     nightly_notice_shown,
                 }))
@@ -811,6 +972,114 @@ fn main() -> eframe::Result<()> {
     // second of the two calls a no-op, so a successor's record is never touched.
     nightly_session::finish_once(&session_watch, nightly_notice_shown);
     result
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::desktop_args;
+
+    /// Build owned startup arguments for synthetic parser tests.
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn region_override_preserves_other_startup_arguments() {
+        let parsed = desktop_args(
+            &args(&["--control", "7979", "--control-token", "fixture", "--region", "it-IT", "--sample", "sales", "book.xlsx"]),
+            None,
+            None,
+        );
+        assert_eq!(parsed.control_port, Some(7979));
+        assert_eq!(parsed.control_token.as_deref(), Some("fixture"));
+        assert_eq!(parsed.sample.as_deref(), Some("sales"));
+        assert_eq!(parsed.files, ["book.xlsx"]);
+        assert_eq!(parsed.region.map(|r| r.tag), Some("it-IT"));
+        assert!(parsed.invalid.is_none());
+        assert!(desktop_args(&args(&["book.xlsx"]), None, None).region.is_none());
+    }
+
+    #[test]
+    fn region_override_stops_at_file_delimiter() {
+        let files = ["--region=invalid", "--region", "--control", "book.xlsx"];
+        let argv = args(&[&["--"][..], &files].concat());
+        let parsed = desktop_args(&argv, None, None);
+        assert_eq!(parsed.files, args(&files));
+        assert!(parsed.region.is_none() && parsed.invalid.is_none());
+    }
+
+    #[test]
+    fn region_override_preserves_other_option_values() {
+        for option in ["--control", "--control-token", "--sample"] {
+            for payload in ["--region=it-IT", "--region"] {
+                let parsed = desktop_args(&args(&[option, payload, "--region", "en-GB", "book.xlsx"]), None, None);
+                assert_eq!(parsed.region.map(|r| r.tag), Some("en-GB"));
+                assert_eq!(parsed.files, ["book.xlsx"]);
+                assert!(parsed.invalid.is_none());
+            }
+        }
+        let parsed = desktop_args(&args(&["--automation-read-root", "--region", "en-GB", "book.xlsx"]), None, None);
+        assert!(parsed.invalid.is_some(), "a missing folder is not repaired by consuming the region flag");
+    }
+
+    #[test]
+    fn region_override_accepts_both_forms_and_canonicalizes_tags() {
+        for (argv, tag) in [(&["--region=en_gb"][..], "en-GB"), (&["--region", "IT_it"][..], "it-IT"), (&["--region=ja-JP"][..], "ja-JP")] {
+            let parsed = desktop_args(&args(argv), None, None);
+            assert_eq!(parsed.region.map(|r| r.tag), Some(tag));
+            assert!(parsed.invalid.is_none());
+        }
+    }
+
+    #[test]
+    fn native_region_override_does_not_persist_across_launches() {
+        for saved in ["en-US", "en-GB"] {
+            let mut s = gridcraft_engine::Session::new();
+            s.prefs = serde_json::from_value(serde_json::json!({"region": saved})).unwrap();
+            let region = desktop_args(&args(&["--region=it_IT"]), None, None).region;
+            s.set_region_override(region.unwrap());
+            s.new_workbook();
+            s.execute("cell.set", serde_json::json!({"cell":"A1", "input":"=DATEVALUE(\"13/01/2026\")"})).unwrap();
+            assert_eq!(s.region().tag, "it-IT");
+            assert_eq!(s.doc().unwrap().wb.region.tag, "it-IT");
+            assert_eq!(
+                s.doc().unwrap().wb.active().unwrap().value(gridcraft_engine::core::CellRef::new(0, 0)),
+                gridcraft_engine::core::Value::Number(46035.0)
+            );
+            let bytes = serde_json::to_vec(&s.prefs).unwrap();
+            let mut restarted = gridcraft_engine::Session::new();
+            restarted.prefs = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(restarted.region().tag, saved);
+        }
+    }
+
+    /// Explicit app.region choices replace the transient override, even when selecting its current tag.
+    #[test]
+    fn native_region_override_preserves_deliberate_preference_changes() {
+        for chosen in ["it-IT", "ja-JP", "en-US"] {
+            let mut s = gridcraft_engine::Session::new();
+            let region = desktop_args(&args(&["--region", "it-IT"]), None, None).region;
+            s.set_region_override(region.unwrap());
+            assert!(s.execute("app.region", serde_json::json!({"region":"unsupported"})).is_err());
+            assert_eq!(s.region().tag, "it-IT");
+            assert_eq!(s.prefs.region, "en-US");
+            s.execute("app.region", serde_json::json!({"region": chosen})).unwrap();
+            s.new_workbook();
+            assert_eq!(s.region().tag, chosen);
+            assert_eq!(s.doc().unwrap().wb.region.tag, chosen);
+            let mut restarted = gridcraft_engine::Session::new();
+            restarted.prefs = serde_json::from_slice(&serde_json::to_vec(&s.prefs).unwrap()).unwrap();
+            assert_eq!(restarted.region().tag, chosen);
+        }
+    }
+
+    #[test]
+    /// Reject missing values and unsupported tags before any workbook is opened.
+    fn region_override_rejects_missing_and_unsupported_tags() {
+        for values in [&["--region"][..], &["--region", "--sample"], &["--region="], &["--region=unknown"], &["--region=42"]] {
+            assert!(desktop_args(&args(values), None, None).invalid.is_some(), "{values:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -909,6 +1178,17 @@ mod launch_separator_tests {
     fn the_launchers_separator_is_never_a_file() {
         let parsed = desktop_args(&launcher_argv(&[]), None, None);
         assert_eq!(parsed, DesktopArgs::default(), "the separator must not reach the file list");
+    }
+
+    #[test]
+    fn the_control_token_stays_out_of_debug_output() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let argv = ["--control-token".to_string(), token.to_string()];
+        let shown = format!("{:?}", desktop_args(&argv, None, None));
+        assert!(!shown.contains(token), "the token must not be printed: {shown}");
+        assert!(shown.contains("<redacted>"), "a set token must show as redacted: {shown}");
+        let unset = format!("{:?}", desktop_args(&[], None, None));
+        assert!(!unset.contains("<redacted>"), "an unset token must not show as redacted: {unset}");
     }
 
     #[test]

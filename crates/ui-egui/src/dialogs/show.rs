@@ -16,6 +16,25 @@ use super::zoom::zoom;
 use super::{Dialog, Field, Json, Key, Map, RefPick, SheetApp, json, vec2};
 use gridcraft_engine::model::PageOrder;
 
+const GO_TO_SPECIAL_VALUE_TYPES: [(&str, &str); 4] = [("numbers", "Numbers"), ("text", "Text"), ("logicals", "Logical"), ("errors", "Errors")];
+
+fn go_to_special_includes(d: &Dialog, value_type: &str) -> bool {
+    d.values.get(value_type).and_then(Json::as_bool).unwrap_or(true)
+}
+
+fn go_to_special_params(d: &Dialog) -> Json {
+    let kind = d.values.get("kind").and_then(Json::as_str).unwrap_or("blanks");
+    let mut params = json!({"kind": kind});
+    if matches!(kind, "constants" | "formulas") {
+        let types: Vec<_> =
+            GO_TO_SPECIAL_VALUE_TYPES.iter().filter_map(|&(value_type, _)| go_to_special_includes(d, value_type).then_some(value_type)).collect();
+        if types.len() != GO_TO_SPECIAL_VALUE_TYPES.len() {
+            params["valueTypes"] = json!(types);
+        }
+    }
+    params
+}
+
 /// Builds the command params from form values for dialogs that need translation.
 /// The parameters OK sends to the dialog's command: its field values, reshaped per dialog.
 /// Unchanged hyperlink display text is omitted so its number or formula stays intact.
@@ -58,6 +77,7 @@ pub(crate) fn build_params(d: &Dialog) -> Json {
                 }
             }
         }
+        "goToSpecial" => v = go_to_special_params(d),
         "fromClipboard" => {
             let delimiter = match d.values.get("separator").and_then(Json::as_str) {
                 Some("semicolon") => ";",
@@ -282,6 +302,10 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                     let arrived = d.picture_inbox.as_ref().and_then(|inbox| {
                         inbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop()
                     });
+                    // Nothing wakes the frame loop when the picker answers, so keep looking.
+                    if arrived.is_none() && d.picture_inbox.is_some() {
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    }
                     if let Some((name, bytes)) = arrived {
                         d.picture_inbox = None;
                         if bytes.len() > 16 * 1024 * 1024 {
@@ -361,21 +385,22 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                         // A bare name has no folder: written as typed it would land in the
                         // process's working directory (`/` from the Finder, the install folder on
                         // Windows), never where the user looks. The picker chooses the folder.
-                        let pick = app.services.pick_save.as_ref();
-                        let target = if path.is_empty() {
-                            pick.and_then(|f| f(&format!("Copy.{fmt}")))
-                        } else if let Some(f) = pick.filter(|_| std::path::Path::new(&path).is_relative()) {
-                            f(&if path.ends_with(&format!(".{fmt}")) { path } else { format!("{path}.{fmt}") })
+                        let has_picker = app.services.pick_save.is_some();
+                        let suggested = if path.is_empty() {
+                            has_picker.then(|| format!("Copy.{fmt}"))
+                        } else if has_picker && std::path::Path::new(&path).is_relative() {
+                            Some(if path.ends_with(&format!(".{fmt}")) { path.clone() } else { format!("{path}.{fmt}") })
                         } else {
-                            Some(path)
+                            None
                         };
-                        if let Some(t) = target {
-                            let id = match fmt.as_str() {
-                                "csv" => "file.exportCsv",
-                                "html" => "file.exportHtml",
-                                _ => "file.saveAs",
-                            };
-                            app.run_or_alert(id, json!({"path": t}));
+                        match suggested {
+                            Some(s) => {
+                                app.pick_path(crate::PathPick::Save(s), crate::app::AfterPick::SaveCopy(fmt));
+                            }
+                            None if !path.is_empty() => {
+                                app.after_pick(crate::app::AfterPick::SaveCopy(fmt), Some(path));
+                            }
+                            None => {}
                         }
                     }
                 }
@@ -404,6 +429,9 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                             ("Save Anyway", crate::SaveLossAnswer::Anyway),
                             ("Save as GridCraft Workbook…", crate::SaveLossAnswer::Json),
                         ] {
+                            if answer == crate::SaveLossAnswer::Json && pending.as_ref().is_some_and(|p| !p.losses.offers_native_alternative()) {
+                                continue;
+                            }
                             if ui.button(lang.tr(label)).clicked() && pending.clone().is_none_or(|p| app.answer_save_loss(answer, p, ui.ctx())) {
                                 open = false;
                             }
@@ -674,6 +702,18 @@ fn ok_cancel_row(ui: &mut egui::Ui, confirm: &mut bool, open: &mut bool, enabled
 
 fn form(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, open: &mut bool) {
     form_fields(app, ui, d);
+    if d.name == "goToSpecial" && matches!(d.values.get("kind").and_then(Json::as_str), Some("constants" | "formulas")) {
+        ui.separator();
+        let lang = crate::i18n::current(ui.ctx());
+        ui.horizontal_wrapped(|ui| {
+            for (value_type, label) in GO_TO_SPECIAL_VALUE_TYPES {
+                let mut checked = go_to_special_includes(d, value_type);
+                if ui.checkbox(&mut checked, lang.tr(label)).changed() {
+                    d.set_value(value_type, json!(checked));
+                }
+            }
+        });
+    }
     ok_cancel(ui, confirm, open);
 }
 
