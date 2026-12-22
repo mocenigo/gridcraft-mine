@@ -18,6 +18,8 @@ pub struct Services {
     /// Desktop: submit the PDF with the chosen settings on a worker.
     pub print_native: Option<printing::Submit>,
     pub pick_open: Option<Box<dyn Fn() -> Option<String>>>,
+    /// Native picker for Data › Get Data (Text/CSV): text formats only (csv, tsv, txt, json).
+    pub pick_text: Option<Box<dyn Fn() -> Option<String>>>,
     pub pick_save: Option<PickSave>,
     /// macOS: start a picker that doesn't block the frame and send its answer (`None` when
     /// cancelled) on the channel; used instead of `pick_open` and `pick_save`. A blocking picker
@@ -72,6 +74,8 @@ pub struct Services {
 pub enum PathPick {
     /// A workbook to open.
     Open,
+    /// Data to import into the workbook.
+    Text,
     /// Where to save; the suggested file name's extension is the file type asked for.
     Save(String),
 }

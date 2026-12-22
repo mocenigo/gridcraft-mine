@@ -45,6 +45,7 @@ impl SheetApp {
             services,
             save_sheet: None,
             printing: Default::default(),
+            print_pages: Default::default(),
             print_feedback_seen: None,
             synthetic: Default::default(),
             ctrl_wheel: false,

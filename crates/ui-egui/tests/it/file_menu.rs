@@ -1127,6 +1127,7 @@ fn an_asynchronous_picker_runs_its_action_when_the_answer_arrives() {
     let capture = asked.clone();
     let mut h = harness(Services {
         pick_save: Some(Box::new(|_| panic!("the blocking picker runs although a sheet is available"))),
+        pick_text: Some(Box::new(|| panic!("Get Data must use the sheet too"))),
         pick_async: Some(Box::new(move |pick, answer| capture.lock().unwrap().push((pick, answer)))),
         ..Default::default()
     });
@@ -1152,6 +1153,16 @@ fn an_asynchronous_picker_runs_its_action_when_the_answer_arrives() {
     answer.send(None).unwrap();
     h.run_steps(2);
     assert!(h.state().message.is_none());
+    let csv = dir.join("people.csv");
+    std::fs::write(&csv, "name;age\nAda;36\n").unwrap();
+    h.state_mut().run_or_alert("data.fromTextCsv", serde_json::json!({"delimiter": ";", "sheet": "Staff"}));
+    let (pick, answer) = next(&asked);
+    assert_eq!(pick, PathPick::Text);
+    answer.send(Some(csv.to_string_lossy().into_owned())).unwrap();
+    h.run_steps(3);
+    let imported = h.state().session.active().unwrap().wb.active().unwrap();
+    assert_eq!(imported.name, "Staff");
+    assert_eq!(imported.value(CellRef::new(1, 1)), Value::Number(36.0));
     // Abandoned (the host dropped it without answering): the picker is free again too.
     h.state_mut().open_dialog("open", serde_json::json!({}));
     let (pick, answer) = next(&asked);
@@ -1785,5 +1796,50 @@ fn a_save_loss_sheet_waits_for_the_gridcraft_path() {
     h.run_steps(3);
     assert!(dir.join("Kept.json").exists());
     assert!(!h.state().session.active().unwrap().is_dirty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn get_data_imports_a_csv_into_the_open_workbook_instead_of_replacing_it() {
+    let dir = std::env::temp_dir().join(format!("gridcraft-get-data-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("people.csv");
+    std::fs::write(&csv, "name,age\nAda,36\n").unwrap();
+    let picked = csv.to_string_lossy().to_string();
+    let workbook_picker_used = Arc::new(Mutex::new(false));
+    let flag = workbook_picker_used.clone();
+    let mut h = harness(Services {
+        pick_text: Some(Box::new(move || Some(picked.clone()))),
+        pick_open: Some(Box::new(move || {
+            *flag.lock().unwrap() = true;
+            None
+        })),
+        ..Default::default()
+    });
+    h.state_mut().run("cell.set", serde_json::json!({"cell": "A1", "input": "42"})).unwrap();
+    // The ribbon button and the keytip both run `data.getData` with no file named.
+    h.state_mut().run_or_alert("data.getData", serde_json::json!({}));
+    assert!(!*workbook_picker_used.lock().unwrap(), "Get Data offers text files, not the workbook picker");
+    assert_eq!(h.state().session.documents().len(), 1, "the workbook is not replaced or duplicated");
+    let d = h.state().session.active().unwrap();
+    assert_eq!(d.wb.sheets.len(), 2, "the data lands on a new sheet");
+    assert_eq!(d.wb.sheets[0].value(CellRef::new(0, 0)), Value::Number(42.0), "the original sheet is untouched");
+    assert_eq!(d.wb.active().unwrap().value(CellRef::new(1, 1)), Value::Number(36.0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn get_data_keeps_the_import_options_when_the_picker_supplies_the_file() {
+    let dir = std::env::temp_dir().join(format!("gridcraft-get-data-opts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("people.csv");
+    std::fs::write(&csv, "name;age\nAda;36\n").unwrap();
+    let picked = csv.to_string_lossy().to_string();
+    let mut h = harness(Services { pick_text: Some(Box::new(move || Some(picked.clone()))), ..Default::default() });
+    h.state_mut().run_or_alert("data.fromTextCsv", serde_json::json!({"delimiter": ";", "sheet": "Staff"}));
+    let d = h.state().session.active().unwrap();
+    let sheet = d.wb.active().unwrap();
+    assert_eq!(sheet.name, "Staff", "the sheet option survives the picker");
+    assert_eq!(sheet.value(CellRef::new(1, 1)), Value::Number(36.0), "the delimiter option survives the picker");
     let _ = std::fs::remove_dir_all(&dir);
 }

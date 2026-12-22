@@ -8,6 +8,7 @@ use crate::PathPick;
 /// What a picked path is for, run once the picker answers ([`SheetApp::pick_path`]).
 pub(crate) enum AfterPick {
     Open,
+    Import(Json),
     SaveAs,
     /// Resume the close or save-loss question only once a destination is known.
     SaveThen {
@@ -43,6 +44,7 @@ impl SheetApp {
         }
         let path = match &pick {
             PathPick::Open => self.services.pick_open.as_ref().and_then(|p| p()),
+            PathPick::Text => self.services.pick_text.as_ref().and_then(|p| p()),
             PathPick::Save(suggested) => self.services.pick_save.as_ref().and_then(|p| p(suggested)),
         };
         Some(self.after_pick(then, path))
@@ -110,6 +112,14 @@ impl SheetApp {
         match then {
             AfterPick::Open => {
                 self.open_path(&path);
+                true
+            }
+            AfterPick::Import(mut params) => {
+                if !params.is_object() {
+                    params = json!({});
+                }
+                params["path"] = json!(path);
+                self.run_or_alert("data.getData", params);
                 true
             }
             AfterPick::SaveAs => {

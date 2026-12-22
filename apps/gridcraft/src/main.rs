@@ -352,6 +352,13 @@ fn services() -> Services {
                 .pick_file()
                 .and_then(|p| p.to_str().map(str::to_string))
         })),
+        pick_text: Some(Box::new(|| {
+            rfd::FileDialog::new()
+                .add_filter("Text files", &["csv", "tsv", "txt", "json"])
+                .add_filter("CSV", &["csv"])
+                .pick_file()
+                .and_then(|p| p.to_str().map(str::to_string))
+        })),
         pick_picture: Some(Box::new(|| {
             rfd::FileDialog::new().add_filter(PICTURE_TYPES.0, PICTURE_TYPES.1).pick_file().and_then(|p| p.to_str().map(str::to_string))
         })),
@@ -437,6 +444,9 @@ mod sheets {
                     dialog = dialog.add_filter(label, exts);
                 }
                 Box::pin(dialog.pick_file())
+            }
+            PathPick::Text => {
+                Box::pin(rfd::AsyncFileDialog::new().add_filter("Text files", &["csv", "tsv", "txt", "json"]).add_filter("CSV", &["csv"]).pick_file())
             }
             PathPick::Save(suggested) => {
                 let (name, types) = super::save_types(&suggested);
